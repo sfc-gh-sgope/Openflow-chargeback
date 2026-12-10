@@ -17,13 +17,16 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-SLOTS_PER_NODE = {"SMALL": 2, "MEDIUM": 3, "LARGE": 3}
-CORES_TO_SIZE = {1: "SMALL", 4: "MEDIUM", 8: "LARGE"}
-CORES_TO_POOL = {
-    1: "INTERNAL_OPENFLOW_0_SMALL",
-    4: "INTERNAL_OPENFLOW_0_MEDIUM",
-    8: "INTERNAL_OPENFLOW_0_LARGE",
-}
+# Runtime size tier by vCPU per node, and the compute pool size class it runs on.
+# Pools are matched by suffix so both INTERNAL_OPENFLOW_0_<CLASS> and
+# per-deployment OPENFLOW_<id>_<CLASS> names work.
+CORES_TO_TIER = {1: "S1", 2: "S2", 3: "S3", 4: "M4", 6: "M6", 8: "L8"}
+CORES_TO_POOL = {1: "SMALL", 2: "SMALL", 3: "SMALL", 4: "MEDIUM", 6: "MEDIUM", 8: "LARGE"}
+
+TIER_SQL = """CASE {c} WHEN 1 THEN 'S1' WHEN 2 THEN 'S2' WHEN 3 THEN 'S3'
+        WHEN 4 THEN 'M4' WHEN 6 THEN 'M6' WHEN 8 THEN 'L8' ELSE 'UNKNOWN' END"""
+POOL_SQL = """CASE WHEN {c} BETWEEN 1 AND 3 THEN 'SMALL' WHEN {c} BETWEEN 4 AND 6 THEN 'MEDIUM'
+        WHEN {c} = 8 THEN 'LARGE' ELSE 'UNKNOWN' END"""
 
 
 def _df_height(df, row_height=35, header=35, max_height=600, min_height=100):
@@ -48,6 +51,18 @@ def run_query(sql: str, suppress_errors=False) -> pd.DataFrame:
 @st.cache_data(ttl=3600, show_spinner=False)
 def discover_event_tables():
     tables = []
+    # gen 2: event table is a parameter on each deployment
+    try:
+        for row in session.sql("SHOW OPENFLOW DEPLOYMENTS").collect():
+            dep = row["name"]
+            prm = session.sql(
+                f'SHOW PARAMETERS LIKE \'EVENT_TABLE\' IN OPENFLOW DEPLOYMENT "{dep}"'
+            ).collect()
+            if prm and prm[0]["value"]:
+                tables.append(prm[0]["value"].strip())
+    except Exception:
+        pass
+    # gen 1: event table is a property on the data plane integration
     try:
         rows = session.sql("SHOW OPENFLOW DATA PLANE INTEGRATIONS").collect()
         for row in rows:
@@ -57,6 +72,9 @@ def discover_event_tables():
             et = props.get("EVENT_TABLE", "").strip()
             if et:
                 tables.append(et)
+    except Exception:
+        pass
+    try:
         if not tables:
             param_rows = session.sql("SHOW PARAMETERS LIKE 'EVENT_TABLE' IN ACCOUNT").collect()
             if param_rows:
@@ -90,7 +108,7 @@ EVENT_TABLE = st.sidebar.selectbox("Event Table", event_tables)
 
 page = st.sidebar.radio(
     "Navigate",
-    ["📊 Overview", "🖥️ Runtime Attribution", "🔗 Connector Attribution", "⚖️ Reconciliation"],
+    ["📊 Overview", "🖥️ Runtime Attribution", "🔗 Connector Attribution"],
 )
 
 default_end = datetime.date.today()
@@ -116,8 +134,8 @@ st.sidebar.caption(f"Role: {ctx_role}  |  WH: {selected_wh}")
 def build_byoc_sql(start, end):
     return f"""
 SELECT
-    DATE_TRUNC('hour', CONVERT_TIMEZONE('UTC', start_time))  AS hour,
-    DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', start_time))   AS day,
+    DATE_TRUNC('hour', CONVERT_TIMEZONE('UTC', start_time))::TIMESTAMP_NTZ AS hour,
+    DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', start_time))::TIMESTAMP_NTZ  AS day,
     data_plane_id,
     'BYOC'                          AS data_plane_type,
     runtime_key,
@@ -132,9 +150,18 @@ WHERE data_plane_type = 'BYOC'
 def build_spcs_metering_sql(start, end):
     return f"""
 SELECT
-    DATE_TRUNC('hour', CONVERT_TIMEZONE('UTC', start_time)) AS hour,
-    DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', start_time))  AS day,
-    name                           AS pool_name,
+    DATE_TRUNC('hour', CONVERT_TIMEZONE('UTC', start_time))::TIMESTAMP_NTZ AS hour,
+    DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', start_time))::TIMESTAMP_NTZ  AS day,
+    name                           AS pool_full_name,
+    CASE
+        WHEN ENDSWITH(name, '_CONTROL_POOL') THEN 'CONTROL'
+        ELSE COALESCE(REGEXP_SUBSTR(name, '_(SMALL|MEDIUM|LARGE)$', 1, 1, 'e'), 'OTHER')
+    END                            AS pool_name,
+    CASE
+        WHEN ENDSWITH(name, '_CONTROL_POOL')               THEN 'CONTROL_POOL'
+        WHEN REGEXP_LIKE(name, '.*_(SMALL|MEDIUM|LARGE)$') THEN 'RUNTIME_POOL'
+        ELSE 'OTHER'
+    END                            AS pool_category,
     'SNOWFLAKE'                    AS data_plane_type,
     credits_used                   AS credits
 FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
@@ -172,8 +199,9 @@ SELECT
     DATE_TRUNC('day', timestamp) AS day,
     resource_attributes:"openflow.dataplane.id"::STRING AS data_plane_id,
     REPLACE(resource_attributes:"k8s.namespace.name"::STRING, 'runtime-', '') AS runtime_key,
-    record_attributes:"id"::STRING AS process_group_id,
-    record_attributes:"name"::STRING AS process_group_name,
+    IFF(record_attributes:"connectorName" IS NOT NULL, 'GEN2', 'GEN1') AS connector_generation,
+    COALESCE(record_attributes:"snowOpenflowConnectorId"::STRING, record_attributes:"id"::STRING) AS process_group_id,
+    COALESCE(record_attributes:"connectorName"::STRING, record_attributes:"name"::STRING) AS process_group_name,
     SUM(CASE WHEN record:"metric":"name"::STRING = 'processgroup.bytes.received'
              THEN value::NUMBER ELSE 0 END) AS bytes_received,
     SUM(CASE WHEN record:"metric":"name"::STRING = 'processgroup.bytes.sent'
@@ -183,11 +211,15 @@ SELECT
 FROM {event_table}
 WHERE record_type = 'METRIC'
   AND record_attributes:"type"::STRING = 'process-group'
-  AND record_attributes:"tree.level"::STRING = '1'
   AND resource_attributes:"k8s.namespace.name"::STRING ILIKE 'runtime-%'
+  -- gen 2 connector = level-0 group with connectorName; gen 1 connector = level-1 group
+  AND (
+        (record_attributes:"connectorName" IS NOT NULL AND record_attributes:"tree.level"::STRING = '0')
+     OR (record_attributes:"connectorName" IS NULL     AND record_attributes:"tree.level"::STRING = '1')
+  )
   AND timestamp >= '{start}'
   AND timestamp < DATEADD(day, 1, '{end}'::DATE)
-GROUP BY 1, 2, 3, 4, 5, 6
+GROUP BY 1, 2, 3, 4, 5, 6, 7
 """
 
 
@@ -197,13 +229,8 @@ SELECT
     REPLACE(resource_attributes:"k8s.namespace.name"::STRING, 'runtime-', '') AS runtime_key,
     resource_attributes:"openflow.dataplane.id"::STRING AS data_plane_id,
     MAX(value::NUMBER) AS max_cores,
-    CASE MAX(value::NUMBER)
-        WHEN 1 THEN 'SMALL' WHEN 4 THEN 'MEDIUM' WHEN 8 THEN 'LARGE' ELSE 'UNKNOWN' END AS runtime_size,
-    CASE MAX(value::NUMBER)
-        WHEN 1 THEN 'INTERNAL_OPENFLOW_0_SMALL'
-        WHEN 4 THEN 'INTERNAL_OPENFLOW_0_MEDIUM'
-        WHEN 8 THEN 'INTERNAL_OPENFLOW_0_LARGE'
-        ELSE 'UNKNOWN' END AS inferred_pool_name,
+    {TIER_SQL.format(c="MAX(value::NUMBER)")} AS runtime_size,
+    {POOL_SQL.format(c="MAX(value::NUMBER)")} AS inferred_pool_name,
     MAX(timestamp) AS last_seen
 FROM {event_table}
 WHERE record_type = 'METRIC'
@@ -238,6 +265,9 @@ GROUP BY 1, 2, 3
 def compute_runtime_credits(byoc_df, spcs_metering_df, spcs_cpu_df, mapping_df, runtime_hours_df=None):
     runtime_rows = []
     spcs_detail = pd.DataFrame()
+    if not spcs_metering_df.empty:
+        # Only *_SMALL/*_MEDIUM/*_LARGE pools run runtimes; control and other pools are not attributed
+        spcs_metering_df = spcs_metering_df[spcs_metering_df["POOL_CATEGORY"] == "RUNTIME_POOL"]
 
     if not byoc_df.empty:
         byoc_daily = (
@@ -250,19 +280,21 @@ def compute_runtime_credits(byoc_df, spcs_metering_df, spcs_cpu_df, mapping_df, 
     if runtime_hours_df is not None and not runtime_hours_df.empty and not spcs_metering_df.empty:
         rh = runtime_hours_df.copy()
         rh["HOUR"] = pd.to_datetime(rh["HOUR"], utc=True).dt.tz_localize(None)
-        rh["RUNTIME_SIZE"] = rh["CORES"].map(CORES_TO_SIZE)
+        rh["RUNTIME_SIZE"] = rh["CORES"].map(CORES_TO_TIER)
         rh["POOL_NAME"] = rh["CORES"].map(CORES_TO_POOL)
         rh = rh.dropna(subset=["POOL_NAME"])
 
         if "NODE_COUNT" not in rh.columns:
             rh["NODE_COUNT"] = 1
-        nodes_per_pool_hour = (
-            rh.groupby(["HOUR", "POOL_NAME", "RUNTIME_SIZE"])["NODE_COUNT"]
-            .sum().reset_index()
-            .rename(columns={"NODE_COUNT": "POOL_TOTAL_NODES"})
+        # Different tiers share a pool, so weight by vCPU (cores x nodes), not node count
+        rh["VCPU_WEIGHT"] = rh["CORES"] * rh["NODE_COUNT"]
+        pool_hour_totals = (
+            rh.groupby(["HOUR", "POOL_NAME"])
+            .agg(POOL_TOTAL_NODES=("NODE_COUNT", "sum"), POOL_TOTAL_VCPU=("VCPU_WEIGHT", "sum"))
+            .reset_index()
         )
-        rh = rh.merge(nodes_per_pool_hour, on=["HOUR", "POOL_NAME", "RUNTIME_SIZE"])
-        rh["RUNTIME_SHARE"] = rh["NODE_COUNT"] / rh["POOL_TOTAL_NODES"]
+        rh = rh.merge(pool_hour_totals, on=["HOUR", "POOL_NAME"])
+        rh["RUNTIME_SHARE"] = rh["VCPU_WEIGHT"] / rh["POOL_TOTAL_VCPU"]
 
         sm = spcs_metering_df.copy()
         sm["HOUR"] = pd.to_datetime(sm["HOUR"], utc=True).dt.tz_localize(None)
@@ -291,11 +323,12 @@ def compute_runtime_credits(byoc_df, spcs_metering_df, spcs_cpu_df, mapping_df, 
             pool_totals.rename(columns={"WEIGHTED_CPU": "POOL_TOTAL_CPU"}, inplace=True)
             cpu_mapped = cpu_mapped.merge(pool_totals, on=["HOUR", "POOL_NAME"])
             cpu_mapped["RUNTIME_SHARE"] = cpu_mapped["WEIGHTED_CPU"] / cpu_mapped["POOL_TOTAL_CPU"]
-            spcs_hourly = spcs_metering_df.rename(columns={"POOL_NAME": "POOL_NAME_M"})
+            spcs_hourly = (
+                spcs_metering_df.groupby(["HOUR", "POOL_NAME"])
+                .agg(POOL_CREDITS=("CREDITS", "sum")).reset_index()
+            )
             cpu_mapped = cpu_mapped.merge(
-                spcs_hourly[["HOUR", "POOL_NAME_M", "CREDITS"]].rename(
-                    columns={"POOL_NAME_M": "POOL_NAME", "CREDITS": "POOL_CREDITS"}
-                ),
+                spcs_hourly,
                 on=["HOUR", "POOL_NAME"],
                 how="inner",
             )
@@ -331,7 +364,18 @@ def compute_connector_credits(connector_df, runtime_credits_hourly, model="weigh
         df["PROCESSING_SHARE"] = df.groupby(["HOUR", "RUNTIME_KEY"])["PROCESSING_TIME_NS"].transform(
             lambda x: x / x.sum() if x.sum() > 0 else 0
         )
-        df["WEIGHTED_SCORE"] = 0.55 * df["BYTES_SHARE"] + 0.45 * df["PROCESSING_SHARE"]
+        # If one signal is zero for every connector in a runtime-hour, give its weight to the
+        # other signal so the runtime's credits are still fully attributed.
+        grp = df.groupby(["HOUR", "RUNTIME_KEY"])
+        has_bytes = grp["BYTES_TOTAL"].transform("sum") > 0
+        has_proc = grp["PROCESSING_TIME_NS"].transform("sum") > 0
+        df["BYTES_WEIGHT"] = 0.0
+        df.loc[has_bytes & has_proc, "BYTES_WEIGHT"] = 0.55
+        df.loc[has_bytes & ~has_proc, "BYTES_WEIGHT"] = 1.0
+        df["PROCESSING_WEIGHT"] = 0.0
+        df.loc[has_bytes & has_proc, "PROCESSING_WEIGHT"] = 0.45
+        df.loc[~has_bytes & has_proc, "PROCESSING_WEIGHT"] = 1.0
+        df["WEIGHTED_SCORE"] = df["BYTES_WEIGHT"] * df["BYTES_SHARE"] + df["PROCESSING_WEIGHT"] * df["PROCESSING_SHARE"]
         metric_col = "WEIGHTED_SCORE"
 
     if metric_col != "WEIGHTED_SCORE":
@@ -349,8 +393,27 @@ def compute_connector_credits(connector_df, runtime_credits_hourly, model="weigh
     merged = df.merge(rcr, on=["HOUR", "RUNTIME_KEY"], how="inner")
     merged["ATTRIBUTED_CREDITS"] = merged["RUNTIME_CREDITS"] * merged["SHARE"]
     if "BYTES_SHARE" in merged.columns:
-        merged["CREDITS_FROM_BYTES"] = merged["RUNTIME_CREDITS"] * 0.55 * merged["BYTES_SHARE"]
-        merged["CREDITS_FROM_PROCESSING"] = merged["RUNTIME_CREDITS"] * 0.45 * merged["PROCESSING_SHARE"]
+        merged["CREDITS_FROM_BYTES"] = merged["RUNTIME_CREDITS"] * merged["BYTES_WEIGHT"] * merged["BYTES_SHARE"]
+        merged["CREDITS_FROM_PROCESSING"] = merged["RUNTIME_CREDITS"] * merged["PROCESSING_WEIGHT"] * merged["PROCESSING_SHARE"]
+    merged["CREDITS_FROM_IDLE"] = 0.0
+
+    # Idle hours: the runtime was billed but no connector had any activity for this model
+    # (bytes for Data Volume; bytes or processing time for Weighted), or reported no telemetry.
+    # Split those credits evenly across every connector seen on that runtime in the period.
+    hour_share = merged.groupby(["HOUR", "RUNTIME_KEY"])["SHARE"].sum().rename("SHARE_SUM").reset_index()
+    idle = rcr.merge(hour_share, on=["HOUR", "RUNTIME_KEY"], how="left")
+    idle = idle[idle["SHARE_SUM"].fillna(0) <= 0]
+    connectors = df[["RUNTIME_KEY", "PROCESS_GROUP_ID", "PROCESS_GROUP_NAME", "CONNECTOR_GENERATION"]].drop_duplicates()
+    connectors["N_CONNECTORS"] = connectors.groupby("RUNTIME_KEY")["PROCESS_GROUP_ID"].transform("count")
+    idle = idle.merge(connectors, on="RUNTIME_KEY", how="inner")
+    if not idle.empty:
+        idle["CREDITS_FROM_IDLE"] = idle["RUNTIME_CREDITS"] / idle["N_CONNECTORS"]
+        idle["ATTRIBUTED_CREDITS"] = idle["CREDITS_FROM_IDLE"]
+        idle = idle.drop(columns=["SHARE_SUM", "N_CONNECTORS"])
+        merged = pd.concat([merged, idle], ignore_index=True)
+        fill_cols = ["BYTES_RECEIVED", "BYTES_SENT", "PROCESSING_TIME_NS", "CREDITS_FROM_BYTES", "CREDITS_FROM_PROCESSING"]
+        for col in [c for c in fill_cols if c in merged.columns]:
+            merged[col] = merged[col].fillna(0)
     return merged
 
 
@@ -423,19 +486,23 @@ if page == "📊 Overview":
 
     byoc_total = byoc_df["CREDITS"].sum() if not byoc_df.empty else 0
     spcs_total = spcs_metering_df["CREDITS"].sum() if not spcs_metering_df.empty else 0
-    spcs_no_control = 0
+    runtime_pool_total = 0
     control_total = 0
+    other_total = 0
     if not spcs_metering_df.empty:
-        is_control = spcs_metering_df["POOL_NAME"].str.contains("CONTROL", case=False, na=False)
-        control_total = spcs_metering_df.loc[is_control, "CREDITS"].sum()
-        spcs_no_control = spcs_total - control_total
+        by_cat = spcs_metering_df.groupby("POOL_CATEGORY")["CREDITS"].sum()
+        runtime_pool_total = by_cat.get("RUNTIME_POOL", 0)
+        control_total = by_cat.get("CONTROL_POOL", 0)
+        other_total = by_cat.get("OTHER", 0)
     total_credits = byoc_total + spcs_total
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total Openflow Credits", f"{total_credits:,.2f}")
     c2.metric("BYOC Credits", f"{byoc_total:,.2f}")
-    c3.metric("SPCS Compute Credits", f"{spcs_no_control:,.2f}")
+    c3.metric("SPCS Runtime Pools", f"{runtime_pool_total:,.2f}")
     c4.metric("SPCS Control Pool", f"{control_total:,.2f}")
+    c5.metric("SPCS Other Pools", f"{other_total:,.2f}",
+              help="Pools not named *_SMALL/_MEDIUM/_LARGE/_CONTROL_POOL (e.g. *_RUNTIME). Not attributed to runtimes.")
 
     if not event_table_available:
         st.info(
@@ -474,7 +541,8 @@ if page == "📊 Overview":
         st.subheader("Credits by Pool")
         if not spcs_metering_df.empty:
             pool_summary = (
-                spcs_metering_df.groupby("POOL_NAME")
+                spcs_metering_df.rename(columns={"POOL_NAME": "POOL_CLASS", "POOL_FULL_NAME": "POOL_NAME"})
+                .groupby("POOL_NAME")
                 .agg(CREDITS=("CREDITS", "sum"))
                 .reset_index()
                 .sort_values("CREDITS", ascending=False)
@@ -532,9 +600,10 @@ if page == "📊 Overview":
     st.subheader("SPCS Pool Daily Breakdown")
     if not spcs_metering_df.empty:
         pool_daily = (
-            spcs_metering_df.groupby(["DAY", "POOL_NAME"])
+            spcs_metering_df.groupby(["DAY", "POOL_FULL_NAME"])
             .agg(CREDITS=("CREDITS", "sum"))
             .reset_index()
+            .rename(columns={"POOL_FULL_NAME": "POOL_NAME"})
         )
         pool_chart = (
             alt.Chart(_fmt_day(pool_daily))
@@ -566,7 +635,7 @@ elif page == "🖥️ Runtime Attribution":
             st.subheader("Pool-Level Credits (unapportioned)")
             st.caption("These are total pool credits. To split by runtime, grant event table access.")
             pool_table = (
-                spcs_metering_df.groupby("POOL_NAME")
+                spcs_metering_df.groupby(["POOL_FULL_NAME", "POOL_CATEGORY"])
                 .agg(TOTAL_CREDITS=("CREDITS", "sum"), DAYS=("DAY", "nunique"))
                 .reset_index()
                 .sort_values("TOTAL_CREDITS", ascending=False)
@@ -665,7 +734,8 @@ elif page == "🖥️ Runtime Attribution":
 
     if not spcs_detail.empty:
         st.subheader("SPCS Node-Weighted Attribution Detail")
-        st.caption("Credits split proportionally by node count per pool per hour. Multi-node runtimes get proportionally more credits.")
+        st.caption("Pool credits per hour (all clusters of a size class) split by vCPU weight = cores x nodes. "
+                   "Tiers sharing a pool (e.g. S1 and S3 on SMALL) are weighted by their vCPUs.")
         spcs_filtered = spcs_detail[spcs_detail["RUNTIME_KEY"].isin(selected_runtimes)] if selected_runtimes else spcs_detail.head(0)
         spcs_summary = (
             spcs_filtered.groupby(["RUNTIME_KEY", "POOL_NAME", "RUNTIME_SIZE"])
@@ -673,11 +743,11 @@ elif page == "🖥️ Runtime Attribution":
                 TOTAL_CREDITS=("CREDITS", "sum"),
                 HOURS_ACTIVE=("HOUR", "nunique"),
                 AVG_NODE_COUNT=("NODE_COUNT", "mean"),
-                AVG_POOL_TOTAL_NODES=("POOL_TOTAL_NODES", "mean"),
+                AVG_VCPU_WEIGHT=("VCPU_WEIGHT", "mean"),
+                AVG_POOL_TOTAL_VCPU=("POOL_TOTAL_VCPU", "mean"),
                 AVG_SHARE=("RUNTIME_SHARE", "mean"),
             ).reset_index().sort_values("TOTAL_CREDITS", ascending=False)
         )
-        spcs_summary["SLOTS_PER_NODE"] = spcs_summary["RUNTIME_SIZE"].map(SLOTS_PER_NODE)
         st.dataframe(spcs_summary, use_container_width=True, height=_df_height(spcs_summary))
 
 
@@ -690,11 +760,35 @@ elif page == "🔗 Connector Attribution":
         index=0,
         horizontal=True,
         help=(
-            "**Weighted Composite**: 55% bytes + 45% processing time. "
-            "**Data Volume**: Proportional to bytes received + sent."
+            "**Weighted Composite**: 55% bytes + 45% processing time; idle hours split evenly across the "
+            "runtime's connectors. "
+            "**Data Volume**: proportional to bytes received + sent; idle hours split evenly across the runtime's connectors."
         ),
     )
     model_key = {"Weighted Composite": "weighted", "Data Volume": "volume"}.get(model, "weighted")
+    st.info(
+        "**Weighted Composite** (default): each connector's share of its runtime's hourly credits is "
+        "55% its share of bytes moved + 45% its share of processing time. If either signal is zero for all "
+        "connectors in an hour, the other counts 100%. In idle hours (runtime billed, no connector activity) "
+        "the credits are split evenly across all connectors on that runtime, so the full runtime cost is charged back.\n\n"
+        "**Data Volume**: each connector's share is based only on bytes received + sent (CPU is ignored). "
+        "Best for streaming or file-copy workloads. In idle hours (runtime billed, no bytes moved) the credits "
+        "are split evenly across all connectors on that runtime."
+    )
+    st.markdown(
+        "**Example (both models):** a runtime costs 1 credit/hour for 7 days (168 credits) with connectors A, B and C. "
+        "Every day A is active for 2 hours and moves 900 MB (450 MB/hour); B is active for 1 hour (overlapping "
+        "A's first hour) and moves 100 MB; C is idle. A and B use equal processing time in their shared hour. "
+        "Each day has 1 shared hour, 1 A-only hour and 22 idle hours.\n\n"
+        "| Hour type (per day) | Weighted Composite | Data Volume |\n"
+        "|---|---|---|\n"
+        "| Shared hour (A 450 MB, B 100 MB) | A 0.675, B 0.325 | A 0.818, B 0.182 |\n"
+        "| A-only hour | A 1.0 | A 1.0 |\n"
+        "| 22 idle hours | 7.33 each to A, B, C | 7.33 each to A, B, C |\n"
+        "| **7-day total** | **A 63.06, B 53.61, C 51.33** | **A 64.06, B 52.61, C 51.33** |\n\n"
+        "Weighted shared hour: A = 0.55 x (450/550) + 0.45 x 0.5 = 0.675; B = 0.55 x (100/550) + 0.45 x 0.5 = 0.325. "
+        "Data Volume rewards A more for moving more data; Weighted gives B more credit for its processing time."
+    )
 
     if connector_df.empty:
         st.warning(
@@ -708,6 +802,9 @@ elif page == "🔗 Connector Attribution":
         st.stop()
 
     attributed = compute_connector_credits(connector_df, runtime_hourly, model=model_key)
+    if not attributed.empty:
+        # Same connector name can exist on several runtimes; label by runtime to keep them apart
+        attributed["CONNECTOR"] = attributed["RUNTIME_KEY"] + " / " + attributed["PROCESS_GROUP_NAME"]
     if attributed.empty:
         st.warning("Could not compute connector attribution. Check runtime-to-connector join.")
         st.stop()
@@ -720,7 +817,7 @@ elif page == "🔗 Connector Attribution":
     st.subheader(f"Connector Credits Over Time ({model})")
     daily_conn = (
         attributed.assign(DAY=attributed["HOUR"].dt.floor("D"))
-        .groupby(["DAY", "PROCESS_GROUP_NAME"])
+        .groupby(["DAY", "CONNECTOR"])
         .agg(ATTRIBUTED_CREDITS=("ATTRIBUTED_CREDITS", "sum"))
         .reset_index()
     )
@@ -731,10 +828,10 @@ elif page == "🔗 Connector Attribution":
             .encode(
                 x=alt.X("DAY:O", title="Date", sort=None),
                 y=alt.Y("ATTRIBUTED_CREDITS:Q", title="Attributed Credits", stack=True),
-                color=alt.Color("PROCESS_GROUP_NAME:N", title="Connector", scale=alt.Scale(range=SNOWFLAKE_COLORS)),
+                color=alt.Color("CONNECTOR:N", title="Connector", scale=alt.Scale(range=SNOWFLAKE_COLORS)),
                 tooltip=[
                     "DAY:O",
-                    "PROCESS_GROUP_NAME:N",
+                    "CONNECTOR:N",
                     alt.Tooltip("ATTRIBUTED_CREDITS:Q", format=",.6f"),
                 ],
             )
@@ -752,15 +849,24 @@ elif page == "🔗 Connector Attribution":
     if "CREDITS_FROM_BYTES" in attributed.columns:
         agg_dict["CREDITS_FROM_BYTES"] = ("CREDITS_FROM_BYTES", "sum")
         agg_dict["CREDITS_FROM_PROCESSING"] = ("CREDITS_FROM_PROCESSING", "sum")
+    if "CREDITS_FROM_IDLE" in attributed.columns:
+        agg_dict["CREDITS_FROM_IDLE"] = ("CREDITS_FROM_IDLE", "sum")
     conn_summary = (
-        attributed.groupby(["RUNTIME_KEY", "PROCESS_GROUP_NAME"])
+        attributed.groupby(["RUNTIME_KEY", "PROCESS_GROUP_NAME", "CONNECTOR_GENERATION"])
         .agg(**agg_dict)
         .reset_index()
         .sort_values("CONNECTOR_TOTAL_CREDITS", ascending=False)
     )
-    runtime_totals = conn_summary.groupby("RUNTIME_KEY")["CONNECTOR_TOTAL_CREDITS"].transform("sum")
-    conn_summary.insert(2, "RUNTIME_TOTAL_CREDITS", runtime_totals)
-    conn_summary.insert(3, "PCT_OF_RUNTIME", (conn_summary["CONNECTOR_TOTAL_CREDITS"] / runtime_totals * 100).round(2).astype(str) + "%")
+    # Actual runtime credits for the period (includes hours with no connector activity)
+    actual_rt = runtime_hourly.groupby("RUNTIME_KEY")["CREDITS"].sum()
+    runtime_totals = conn_summary["RUNTIME_KEY"].map(actual_rt).fillna(0)
+    conn_summary.insert(3, "RUNTIME_TOTAL_CREDITS", runtime_totals)
+    conn_summary.insert(4, "PCT_OF_RUNTIME", (conn_summary["CONNECTOR_TOTAL_CREDITS"] / runtime_totals.replace(0, float("nan")) * 100).round(2).astype(str) + "%")
+    unattributed = (actual_rt - conn_summary.groupby("RUNTIME_KEY")["CONNECTOR_TOTAL_CREDITS"].sum()).reindex(conn_summary["RUNTIME_KEY"].unique())
+    if (unattributed > 0.01).any():
+        reason = "no connector telemetry for the runtime in those hours"
+        st.caption(f"Unattributed runtime credits ({reason}): "
+                   + ", ".join(f"{k}: {v:,.2f}" for k, v in unattributed.items() if v > 0.01))
     st.dataframe(conn_summary, use_container_width=True, height=_df_height(conn_summary))
 
     st.subheader("Attribution Model Comparison")
@@ -772,7 +878,8 @@ elif page == "🔗 Connector Attribution":
     for label, cdf in [("Volume", vol_df), ("Weighted", wgt_df)]:
         if not cdf.empty:
             agg = (
-                cdf.groupby("PROCESS_GROUP_NAME")
+                cdf.assign(PROCESS_GROUP_NAME=cdf["RUNTIME_KEY"] + " / " + cdf["PROCESS_GROUP_NAME"])
+                .groupby("PROCESS_GROUP_NAME")
                 .agg(CREDITS=("ATTRIBUTED_CREDITS", "sum"))
                 .reset_index()
             )
@@ -798,107 +905,3 @@ elif page == "🔗 Connector Attribution":
             .properties(height=max(200, len(comparison["PROCESS_GROUP_NAME"].unique()) * 60))
         )
         st.altair_chart(bars, use_container_width=True)
-
-
-elif page == "⚖️ Reconciliation":
-    st.title("⚖️ Credit reconciliation & validation")
-
-    st.subheader("SPCS Pool-Level Credits")
-    if spcs_metering_df.empty:
-        st.info("No SPCS metering data available.")
-    else:
-        sm = spcs_metering_df.copy()
-        sm["DAY"] = pd.to_datetime(sm["DAY"], utc=True).dt.tz_localize(None).dt.normalize()
-        is_ctrl = sm["POOL_NAME"].str.contains("CONTROL", case=False, na=False)
-        pool_daily = (
-            sm[~is_ctrl].groupby(["DAY", "POOL_NAME"])
-            .agg(POOL_CREDITS=("CREDITS", "sum"))
-            .reset_index()
-        )
-
-        if not spcs_detail.empty:
-            st.caption("Attributed runtime credits vs actual compute pool credits from METERING_HISTORY")
-            sd = spcs_detail.copy()
-            sd["DAY"] = pd.to_datetime(sd["HOUR"], utc=True).dt.tz_localize(None).dt.normalize()
-            attributed_pool = (
-                sd.groupby(["DAY", "POOL_NAME"])
-                .agg(ATTRIBUTED_CREDITS=("CREDITS", "sum"))
-                .reset_index()
-            )
-            recon = pool_daily.merge(attributed_pool, on=["DAY", "POOL_NAME"], how="outer").fillna(0)
-            recon["DRIFT"] = recon["POOL_CREDITS"] - recon["ATTRIBUTED_CREDITS"]
-            recon["DRIFT_PCT"] = (
-                recon["DRIFT"].abs() / recon["POOL_CREDITS"].replace(0, float("nan")) * 100
-            ).round(2)
-            recon_display = recon.sort_values(["DAY", "POOL_NAME"], ascending=[False, True])
-            st.dataframe(recon_display, use_container_width=True, height=_df_height(recon_display))
-
-            drift_alert = recon[recon["DRIFT_PCT"] > 1]
-            if not drift_alert.empty:
-                st.warning(
-                    f"{len(drift_alert)} day/pool combinations have >1% attribution drift. "
-                    "This may indicate runtimes missing from the mapping."
-                )
-            else:
-                st.success("All pool-level attributions are within 1% tolerance.")
-        else:
-            st.caption("Raw pool-level credits (runtime attribution requires event table access)")
-            pool_daily_display = pool_daily.sort_values("DAY", ascending=False)
-            st.dataframe(pool_daily_display, use_container_width=True, height=_df_height(pool_daily_display))
-
-    st.divider()
-
-    st.subheader("BYOC Credit Reconciliation")
-    st.caption("Runtime credits from OPENFLOW_USAGE_HISTORY (direct, no estimation needed)")
-    if not byoc_df.empty:
-        byoc_daily_recon = byoc_df.groupby("DAY").agg(TOTAL_CREDITS=("CREDITS", "sum")).reset_index()
-        byoc_display = byoc_daily_recon.sort_values("DAY", ascending=False)
-        st.dataframe(byoc_display, use_container_width=True, height=_df_height(byoc_display))
-        st.success("BYOC credits are sourced directly from OPENFLOW_USAGE_HISTORY - no estimation involved.")
-    else:
-        st.info("No BYOC data in the selected range.")
-
-    st.divider()
-
-    st.subheader("SPCS Control Pool Overhead")
-    st.caption("Credits consumed by INTERNAL_OPENFLOW_0_CONTROL_POOL (infrastructure, not attributed to runtimes)")
-    if not spcs_metering_df.empty:
-        control = spcs_metering_df[spcs_metering_df["POOL_NAME"].str.contains("CONTROL", case=False, na=False)]
-        if not control.empty:
-            control_daily = control.groupby("DAY").agg(CREDITS=("CREDITS", "sum")).reset_index()
-            c1, c2 = st.columns([1, 2])
-            with c1:
-                st.metric("Total Control Pool Credits", f"{control_daily['CREDITS'].sum():,.2f}")
-            with c2:
-                chart = (
-                    alt.Chart(_fmt_day(control_daily))
-                    .mark_bar(color="#29B5E8")
-                    .encode(
-                        x=alt.X("DAY:O", title="Date", sort=None),
-                        y=alt.Y("CREDITS:Q", title="Credits"),
-                        tooltip=["DAY:O", alt.Tooltip("CREDITS:Q", format=",.4f")],
-                    )
-                    .properties(height=200)
-                )
-                st.altair_chart(chart, use_container_width=True)
-        else:
-            st.info("No control pool charges found.")
-    else:
-        st.info("No SPCS metering data.")
-
-    st.divider()
-
-    st.subheader("SQL Model Objects")
-    ctx_db = session.sql("SELECT CURRENT_DATABASE()").collect()[0][0]
-    ctx_schema = session.sql("SELECT CURRENT_SCHEMA()").collect()[0][0]
-    st.caption(f"Target schema: {ctx_db}.{ctx_schema}")
-    st.markdown(f"""
-**Views:** `RUNTIME_CREDITS`, `SPCS_RUNTIME_CREDITS`, `BYOC_RUNTIME_CREDITS`, `CONNECTOR_CREDITS_WEIGHTED`, `RECONCILIATION_*`
-
-**Auto-refresh mapping:**
-```sql
-CALL {ctx_db}.{ctx_schema}.REFRESH_RUNTIME_POOL_MAPPING();
-```
-
-Currently using event table: `{EVENT_TABLE}`
-""")
